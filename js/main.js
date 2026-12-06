@@ -1,4 +1,8 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { VoxelWorld } from './world.js';
 import { MythicEntities } from './entities.js';
 import { PlayerControls } from './controls.js';
@@ -13,7 +17,32 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
 container.appendChild(renderer.domElement);
+
+// Post-processing: subtle bloom for emissive abyss eyes, glow blocks and flashlight
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  0.42, // strength
+  0.55, // radius
+  0.9   // threshold
+);
+composer.addPass(bloomPass);
+composer.addPass(new OutputPass());
+
+// Render the bloom mips at half resolution for mid-range mobile GPUs
+function resizeBloomTargets() {
+  const pr = renderer.getPixelRatio();
+  bloomPass.setSize(
+    Math.max(1, Math.floor(window.innerWidth * pr * 0.5)),
+    Math.max(1, Math.floor(window.innerHeight * pr * 0.5))
+  );
+}
+resizeBloomTargets();
 
 // Lighting Setup
 const hemiLight = new THREE.HemisphereLight(0x87ceeb, 0x1e293b, 0.9);
@@ -126,20 +155,20 @@ function setBiome(biome) {
     scene.fog = new THREE.FogExp2(0x042f49, 0.036);
     hemiLight.color.setHex(0x38bdf8);
     dirLight.intensity = 1.1;
-    playerFlashlight.intensity = 1.2;
+    playerFlashlight.intensity = 28;
   } else if (biome === 'jungle') {
     scene.background = new THREE.Color(0x132a1c);
     scene.fog = new THREE.FogExp2(0x132a1c, 0.034);
     hemiLight.color.setHex(0x86efac);
     dirLight.intensity = 1.25;
-    playerFlashlight.intensity = 0.8;
+    playerFlashlight.intensity = 18;
   } else {
     // Dark Grunge Mode
     scene.background = new THREE.Color(0x090a0d);
     scene.fog = new THREE.FogExp2(0x090a0d, 0.048);
     hemiLight.color.setHex(0x475569);
     dirLight.intensity = 0.45;
-    playerFlashlight.intensity = 3.2; // Strong horror flashlight beam
+    playerFlashlight.intensity = 150; // Strong horror flashlight beam
   }
 
   world.generate(biome, seed);
@@ -169,9 +198,17 @@ document.getElementById('start-btn').addEventListener('click', () => {
 });
 
 window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+
+  camera.aspect = width / height;
   camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
+
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(width, height);
+
+  composer.setSize(width, height);
+  resizeBloomTargets();
 });
 
 // Initialize default world preview behind start modal
@@ -184,6 +221,9 @@ const dangerAlert = document.getElementById('danger-alert');
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
+
+  // Drive water/caustic time and ambient particles even behind the start modal
+  world.update(dt);
 
   if (document.getElementById('overlay').style.display === 'none') {
     controls.updateEndlessMine(dt);
@@ -214,7 +254,7 @@ function animate() {
     camera.position.set(player.pos.x, player.pos.y + eyeHeight, player.pos.z);
 
     // Update Mythical Creature & Proximity Alert
-    const distToEntity = entities.update(dt, player.pos, controls.isCrouching);
+    const distToEntity = entities.update(dt, player.pos, controls.isCrouching, camera);
     if (distToEntity < 18) {
       dangerAlert.style.display = 'block';
       sound.playEntityProximity(currentBiome, distToEntity);
@@ -223,7 +263,7 @@ function animate() {
     }
   }
 
-  renderer.render(scene, camera);
+  composer.render(dt);
 }
 
 animate();
