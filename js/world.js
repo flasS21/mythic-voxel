@@ -15,6 +15,51 @@ function createSeededRandom(seedStr) {
   };
 }
 
+function hashString(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function hash2(seed, x, y) {
+  let h = (seed ^ Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263)) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function smoothStep(t) {
+  return t * t * (3 - 2 * t);
+}
+
+function valueNoise(seed, x, y) {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const tx = smoothStep(x - xi);
+  const ty = smoothStep(y - yi);
+  const a = hash2(seed, xi, yi);
+  const b = hash2(seed, xi + 1, yi);
+  const c = hash2(seed, xi, yi + 1);
+  const d = hash2(seed, xi + 1, yi + 1);
+  return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+}
+
+function fbm(seed, x, y, octaves = 4) {
+  let amp = 0.5;
+  let freq = 1;
+  let sum = 0;
+  let norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    sum += valueNoise(seed + i * 1013, x * freq, y * freq) * amp;
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2;
+  }
+  return sum / norm;
+}
+
 function clampByte(v) {
   return Math.max(0, Math.min(255, Math.round(v)));
 }
@@ -305,28 +350,25 @@ const WATER_VERTEX = `
 uniform float uTime;
 varying vec3 vWaterWorld;
 varying vec3 vWaterNormal;
-varying vec2 vWaterUv;
 
 void main() {
-  vWaterUv = uv;
-  vec3 p = position;
+  vec4 world = modelMatrix * vec4(position, 1.0);
   float t = uTime;
+  float x = world.x;
+  float z = world.z;
 
-  float a1 = p.x * 0.16 + t * 1.15;
-  float a2 = p.y * 0.21 - t * 0.95;
-  float a3 = (p.x + p.y) * 0.09 + t * 0.7;
-  float a4 = (p.x - p.y) * 0.27 + t * 1.6;
+  float a1 = x * 0.16 + t * 1.15;
+  float a2 = z * 0.21 - t * 0.95;
+  float a3 = (x + z) * 0.09 + t * 0.7;
+  float a4 = (x - z) * 0.27 + t * 1.6;
 
-  p.z += sin(a1) * 0.55 + sin(a2) * 0.38 + sin(a3) * 0.5 + sin(a4) * 0.16;
+  world.y += sin(a1) * 0.55 + sin(a2) * 0.38 + sin(a3) * 0.5 + sin(a4) * 0.16;
 
   float dwdx = 0.55 * 0.16 * cos(a1) + 0.5 * 0.09 * cos(a3) + 0.16 * 0.27 * cos(a4);
-  float dwdy = 0.38 * 0.21 * cos(a2) + 0.5 * 0.09 * cos(a3) - 0.16 * 0.27 * cos(a4);
+  float dwdz = 0.38 * 0.21 * cos(a2) + 0.5 * 0.09 * cos(a3) - 0.16 * 0.27 * cos(a4);
 
-  vec3 localNormal = normalize(vec3(-dwdx * 3.4, -dwdy * 3.4, 1.0));
-  vWaterNormal = normalize(mat3(modelMatrix) * localNormal);
-
-  vec4 world = modelMatrix * vec4(p, 1.0);
   vWaterWorld = world.xyz;
+  vWaterNormal = normalize(vec3(-dwdx * 3.4, 1.0, -dwdz * 3.4));
   gl_Position = projectionMatrix * viewMatrix * world;
 }
 `;
@@ -342,7 +384,6 @@ uniform vec3 uFogColor;
 uniform float uFogDensity;
 varying vec3 vWaterWorld;
 varying vec3 vWaterNormal;
-varying vec2 vWaterUv;
 
 void main() {
   vec3 N = normalize(vWaterNormal);
@@ -375,12 +416,24 @@ void main() {
 export class VoxelWorld {
   constructor(scene) {
     this.scene = scene;
-    this.blocks = new Map();
     this.meshes = [];
     this.boxGeo = new THREE.BoxGeometry(1, 1, 1);
     this.waterSurface = null;
     this.biome = 'sea';
     this.time = 0;
+
+    // Infinite chunk-based world
+    this.chunkSize = 16;
+    this.viewChunks = 2;
+    this.chunks = new Map();
+    this.pendingChunks = [];
+    this.pendingSet = new Set();
+    this.edits = new Map();
+    this.seedStr = 'MYTHIC-2026';
+    this.seedHash = hashString(this.seedStr);
+    this.currentCx = 0;
+    this.currentCz = 0;
+    this.hasCentered = false;
 
     // Shared time uniform drives the water shader and the caustic injection
     this.timeUniform = { value: 0 };
@@ -399,7 +452,7 @@ export class VoxelWorld {
     };
 
     // High-segment ocean mesh + shader (geometry/material cached & reused)
-    this.waterGeometry = new THREE.PlaneGeometry(140, 140, 80, 80);
+    this.waterGeometry = new THREE.PlaneGeometry(240, 240, 80, 80);
     this.waterMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uTime: this.timeUniform,
@@ -415,6 +468,16 @@ export class VoxelWorld {
       fragmentShader: WATER_FRAGMENT,
       transparent: true,
       depthWrite: false,
+      side: THREE.DoubleSide
+    });
+
+    this.riverGeometry = new THREE.PlaneGeometry(240, 240, 1, 1);
+    this.riverMaterial = new THREE.MeshStandardMaterial({
+      color: 0x0e7490,
+      transparent: true,
+      opacity: 0.62,
+      roughness: 0.18,
+      metalness: 0.4,
       side: THREE.DoubleSide
     });
 
@@ -458,11 +521,13 @@ export class VoxelWorld {
   }
 
   clear() {
-    for (const m of this.meshes) {
-      this.scene.remove(m);
-    }
+    for (const chunk of this.chunks.values()) this.disposeChunkMeshes(chunk);
+    this.chunks.clear();
+    this.pendingChunks = [];
+    this.pendingSet.clear();
     this.meshes = [];
-    this.blocks.clear();
+    this.edits.clear();
+    this.hasCentered = false;
 
     if (this.waterSurface) {
       this.scene.remove(this.waterSurface);
@@ -473,98 +538,386 @@ export class VoxelWorld {
     for (const u of this.causticUniforms) u.value = 0;
   }
 
-  addBlock(x, y, z, type) {
-    const k = this.key(x, y, z);
-    if (this.blocks.has(k)) return;
-    const mat = this.materials[type] || this.materials.stone;
-    const mesh = new THREE.Mesh(this.boxGeo, mat);
-    mesh.position.set(Math.round(x), Math.round(y), Math.round(z));
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    mesh.userData = { isBlock: true, type };
-    this.scene.add(mesh);
-    this.blocks.set(k, mesh);
-    this.meshes.push(mesh);
+  chunkKey(cx, cz) {
+    return `${cx},${cz}`;
   }
 
-  removeBlock(mesh) {
-    if (!mesh || !mesh.userData?.isBlock) return false;
-    const k = this.key(mesh.position.x, mesh.position.y, mesh.position.z);
-    this.blocks.delete(k);
-    this.scene.remove(mesh);
-    this.meshes = this.meshes.filter((m) => m !== mesh);
+  getChunkAt(x, z) {
+    const size = this.chunkSize;
+    return this.chunks.get(this.chunkKey(Math.floor(Math.round(x) / size), Math.floor(Math.round(z) / size)));
+  }
+
+  getBlock(x, y, z) {
+    const chunk = this.getChunkAt(x, z);
+    return chunk ? chunk.blocks.get(this.key(x, y, z)) : null;
+  }
+
+  setRaw(chunk, x, y, z, type) {
+    chunk.blocks.set(this.key(x, y, z), type);
+  }
+
+  addBlock(x, y, z, type) {
+    const xi = Math.round(x);
+    const yi = Math.round(y);
+    const zi = Math.round(z);
+    const size = this.chunkSize;
+    const ck = this.chunkKey(Math.floor(xi / size), Math.floor(zi / size));
+    const chunk = this.chunks.get(ck);
+    if (!chunk) return;
+    const bk = this.key(xi, yi, zi);
+    chunk.blocks.set(bk, type);
+    this.recordEdit(ck, bk, type);
+    this.buildChunkMeshes(chunk);
+  }
+
+  removeBlockAt(x, y, z) {
+    const xi = Math.round(x);
+    const yi = Math.round(y);
+    const zi = Math.round(z);
+    const size = this.chunkSize;
+    const ck = this.chunkKey(Math.floor(xi / size), Math.floor(zi / size));
+    const chunk = this.chunks.get(ck);
+    if (!chunk) return false;
+    const bk = this.key(xi, yi, zi);
+    if (!chunk.blocks.has(bk)) return false;
+    chunk.blocks.delete(bk);
+    this.recordEdit(ck, bk, null);
+    this.buildChunkMeshes(chunk);
     return true;
   }
 
-  getGroundHeight(x, z) {
-    for (let y = 20; y >= -5; y--) {
-      if (this.blocks.has(this.key(x, y, z))) return y + 1;
-    }
-    return 1;
+  recordEdit(ck, bk, type) {
+    if (!this.edits.has(ck)) this.edits.set(ck, new Map());
+    this.edits.get(ck).set(bk, type);
   }
 
-  generate(biome, seedStr = 'MYTHIC-2026') {
-    this.clear();
-    this.biome = biome;
-    const rand = createSeededRandom(seedStr + '_' + biome);
-    const radius = 16;
+  getGroundHeight(x, z, maxY = 40) {
+    const chunk = this.getChunkAt(x, z);
+    if (!chunk) return 1;
+    const xi = Math.round(x);
+    const zi = Math.round(z);
+    const top = Math.min(64, Math.floor(maxY));
+    for (let y = top; y >= -24; y--) {
+      if (chunk.blocks.has(this.key(xi, y, zi))) return y + 1;
+    }
+    return -18;
+  }
 
-    for (let x = -radius; x <= radius; x++) {
-      for (let z = -radius; z <= radius; z++) {
-        const wave = Math.sin(x * 0.22 + rand() * 0.4) * Math.cos(z * 0.22) * 2.2;
-        const height = Math.round(wave);
+  terrainHeight(x, z) {
+    const s = this.seedHash;
+    if (this.biome === 'sea') {
+      const base = fbm(s + 11, x * 0.028, z * 0.028, 4);
+      let h = Math.round(base * 9 - 6);
+      const trench = fbm(s + 97, x * 0.019, z * 0.019, 3);
+      if (trench > 0.57) h -= Math.round((trench - 0.57) * 40);
+      return Math.max(-18, h);
+    }
+    if (this.biome === 'jungle') {
+      const base = fbm(s + 23, x * 0.032, z * 0.032, 4);
+      let h = Math.round(base * 10 - 1);
+      const river = fbm(s + 191, x * 0.017, z * 0.017, 3);
+      if (river > 0.6) h -= Math.round((river - 0.6) * 28);
+      return Math.max(-8, h);
+    }
+    const base = fbm(s + 41, x * 0.038, z * 0.038, 4);
+    return Math.round(base * 7 - 2);
+  }
+
+  generateChunk(cx, cz) {
+    const ck = this.chunkKey(cx, cz);
+    if (this.chunks.has(ck)) return;
+    const chunk = { cx, cz, blocks: new Map(), meshes: [] };
+    const rand = createSeededRandom(`${this.seedStr}|${this.biome}|${cx}|${cz}`);
+    const baseX = cx * this.chunkSize;
+    const baseZ = cz * this.chunkSize;
+    const size = this.chunkSize;
+    const biome = this.biome;
+    const s = this.seedHash;
+
+    for (let lx = 0; lx < size; lx++) {
+      for (let lz = 0; lz < size; lz++) {
+        const x = baseX + lx;
+        const z = baseZ + lz;
+        const h = this.terrainHeight(x, z);
+
+        for (let y = h - 5; y <= h; y++) {
+          if (biome !== 'sea' && y < h && y > h - 5) {
+            const cave = fbm(s + 333, x * 0.085, z * 0.085 + y * 0.16, 2);
+            if (cave > 0.7) continue;
+          }
+          let type;
+          if (biome === 'sea') {
+            type = y >= h - 1 ? 'sand' : 'stone';
+          } else if (biome === 'jungle') {
+            type = y >= h ? 'grass' : 'stone';
+          } else {
+            type = y >= h ? (hash2(s + 7, x, z) < 0.3 ? 'rust' : 'concrete') : 'concrete';
+          }
+          this.setRaw(chunk, x, y, z, type);
+        }
+
+        if (!chunk.blocks.has(this.key(x, h, z))) {
+          this.setRaw(chunk, x, h, z, biome === 'sea' ? 'sand' : biome === 'jungle' ? 'grass' : 'concrete');
+        }
 
         if (biome === 'sea') {
-          this.addBlock(x, height - 1, z, 'stone');
-          this.addBlock(x, height, z, 'sand');
-          if (rand() < 0.045 && Math.abs(x) > 3) {
-            this.addBlock(x, height + 1, z, 'coral');
-            if (rand() < 0.5) this.addBlock(x, height + 2, z, 'coral');
+          if (h > -3 && hash2(s + 13, x, z) < 0.05) {
+            this.setRaw(chunk, x, h + 1, z, 'coral');
+            if (hash2(s + 17, x, z) < 0.45) this.setRaw(chunk, x, h + 2, z, 'coral');
           }
         } else if (biome === 'jungle') {
-          this.addBlock(x, height - 1, z, 'stone');
-          this.addBlock(x, height, z, 'grass');
-          // Tall voxel trees (Siren Head will still tower above these)
-          if (rand() < 0.032 && Math.abs(x) > 3 && Math.abs(z) > 3) {
-            const trunkH = 5 + Math.floor(rand() * 2);
-            for (let ty = 1; ty <= trunkH; ty++) {
-              this.addBlock(x, height + ty, z, 'wood');
-            }
-            for (let lx = -2; lx <= 2; lx++) {
-              for (let lz = -2; lz <= 2; lz++) {
-                if (Math.abs(lx) + Math.abs(lz) <= 3) {
-                  this.addBlock(x + lx, height + trunkH + 1, z + lz, 'leaves');
-                }
-              }
-            }
+          const interior = lx > 2 && lx < size - 3 && lz > 2 && lz < size - 3;
+          const treeRoll = hash2(s + 29, x, z);
+          if (interior && h > 0 && treeRoll < 0.04) {
+            this.buildJungleTree(chunk, x, h, z, rand);
+          } else if (h > 0 && hash2(s + 31, x, z) < 0.02) {
+            this.setRaw(chunk, x, h + 1, z, 'leaves');
           }
-        } else {
-          // Dark Grunge industrial ruins
-          this.addBlock(x, height - 1, z, 'concrete');
-          this.addBlock(x, height, z, rand() < 0.35 ? 'rust' : 'concrete');
-          if (rand() < 0.035 && Math.abs(x) > 4) {
-            const pillarH = 4 + Math.floor(rand() * 3);
-            for (let py = 1; py <= pillarH; py++) {
-              this.addBlock(x, height + py, z, 'rust');
-            }
+        } else if (h > -2 && hash2(s + 37, x, z) < 0.06) {
+          this.setRaw(chunk, x, h + 1, z, 'rust');
+        }
+      }
+    }
+
+    this.buildLandmark(chunk, rand, baseX, baseZ);
+    for (const [bk, type] of this.edits.get(ck) || []) {
+      if (type === null) chunk.blocks.delete(bk);
+      else chunk.blocks.set(bk, type);
+    }
+
+    this.buildChunkMeshes(chunk);
+    this.chunks.set(ck, chunk);
+  }
+
+  buildJungleTree(chunk, x, y, z, rand) {
+    const kind = Math.floor(rand() * 3);
+    const trunkH = kind === 0 ? 6 + Math.floor(rand() * 4) : kind === 1 ? 4 + Math.floor(rand() * 3) : 5 + Math.floor(rand() * 3);
+
+    for (let ty = 1; ty <= trunkH; ty++) this.setRaw(chunk, x, y + ty, z, 'wood');
+
+    if (kind === 1) {
+      for (let dx = -2; dx <= 2; dx++) {
+        for (let dz = -2; dz <= 2; dz++) {
+          if (Math.abs(dx) + Math.abs(dz) <= 3) {
+            this.setRaw(chunk, x + dx, y + trunkH + 1, z + dz, 'leaves');
+            if (Math.abs(dx) + Math.abs(dz) <= 1) this.setRaw(chunk, x + dx, y + trunkH + 2, z + dz, 'leaves');
+          }
+        }
+      }
+    } else if (kind === 2) {
+      const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]];
+      for (const [dx, dz] of dirs) {
+        this.setRaw(chunk, x + dx, y + trunkH, z + dz, 'leaves');
+        this.setRaw(chunk, x + dx * 2, y + trunkH, z + dz * 2, 'leaves');
+      }
+    } else {
+      for (let layer = 0; layer < 2; layer++) {
+        for (let dx = -2 + layer; dx <= 2 - layer; dx++) {
+          for (let dz = -2 + layer; dz <= 2 - layer; dz++) {
+            this.setRaw(chunk, x + dx, y + trunkH + 1 + layer, z + dz, 'leaves');
           }
         }
       }
     }
 
-    // Animated underwater caustics only make sense in Sea Mode
+    // Hanging vines
+    for (let i = 0; i < 3; i++) {
+      const vy = y + 2 + Math.floor(rand() * Math.max(1, trunkH - 2));
+      const dir = Math.floor(rand() * 4);
+      const vx = dir === 0 ? 1 : dir === 1 ? -1 : 0;
+      const vz = dir === 2 ? 1 : dir === 3 ? -1 : 0;
+      this.setRaw(chunk, x + vx, vy, z + vz, 'leaves');
+    }
+  }
+
+  buildLandmark(chunk, rand, baseX, baseZ) {
+    const s = this.seedHash;
+
+    if (this.biome === 'sea') {
+      if (hash2(s + 53, chunk.cx, chunk.cz) < 0.55) {
+        const rx = baseX + 4 + Math.floor(rand() * 8);
+        const rz = baseZ + 4 + Math.floor(rand() * 8);
+        const gh = this.terrainHeight(rx, rz);
+        if (gh > -5) {
+          for (let i = 0; i < 6; i++) {
+            const ox = Math.floor(rand() * 5) - 2;
+            const oz = Math.floor(rand() * 5) - 2;
+            const hh = 1 + Math.floor(rand() * 3);
+            for (let y = 1; y <= hh; y++) this.setRaw(chunk, rx + ox, gh + y, rz + oz, 'coral');
+          }
+        }
+      }
+      return;
+    }
+
+    if (this.biome === 'jungle') {
+      if (hash2(s + 61, chunk.cx, chunk.cz) < 0.5) {
+        const rx = baseX + 5 + Math.floor(rand() * 6);
+        const rz = baseZ + 5 + Math.floor(rand() * 6);
+        const gh = this.terrainHeight(rx, rz);
+        if (gh > 1) this.buildJungleTree(chunk, rx, gh, rz, rand);
+      }
+      return;
+    }
+
+    // Dark Grunge: ruined towers and rusted pipes, skipped in fog clearings
+    // Keep the spawn chunk open so the player doesn't start inside a ruin.
+    if (chunk.cx === 0 && chunk.cz === 0) return;
+    const clearing = fbm(s + 71, chunk.cx * 0.41, chunk.cz * 0.41, 2);
+    if (clearing > 0.62) return;
+    if (hash2(s + 73, chunk.cx, chunk.cz) > 0.72) return;
+
+    const tx = baseX + 6 + Math.floor(rand() * 4);
+    const tz = baseZ + 6 + Math.floor(rand() * 4);
+    const gh = this.terrainHeight(tx, tz);
+    const towerH = 6 + Math.floor(rand() * 8);
+
+    for (let y = 1; y <= towerH; y++) {
+      for (let dx = 0; dx < 3; dx++) {
+        for (let dz = 0; dz < 3; dz++) {
+          const edge = dx === 0 || dz === 0 || dx === 2 || dz === 2;
+          if (!edge && hash2(s + 79, tx + dx, tz + dz) > 0.25) continue;
+          if (hash2(s + 83, tx + dx, tz + dz + y * 17) < 0.22) continue;
+          this.setRaw(chunk, tx + dx, gh + y, tz + dz, hash2(s + 89, tx + dx, y) < 0.35 ? 'rust' : 'concrete');
+        }
+      }
+    }
+
+    const pipeY = gh + 2 + Math.floor(rand() * 5);
+    const alongX = rand() < 0.5;
+    const room = alongX ? baseX + 14 - tx : baseZ + 14 - tz;
+    const length = Math.max(2, Math.min(4 + Math.floor(rand() * 5), room));
+    for (let i = 1; i <= length; i++) {
+      const px = tx + (alongX ? i : 1);
+      const pz = tz + (alongX ? 1 : i);
+      this.setRaw(chunk, px, pipeY, pz, 'rust');
+      if (i % 3 === 0) this.setRaw(chunk, px, pipeY + 1, pz, 'rust');
+    }
+  }
+
+  buildChunkMeshes(chunk) {
+    this.disposeChunkMeshes(chunk);
+    const groups = new Map();
+    for (const [bk, type] of chunk.blocks) {
+      const parts = bk.split(',');
+      const x = Number(parts[0]);
+      const y = Number(parts[1]);
+      const z = Number(parts[2]);
+      if (!groups.has(type)) groups.set(type, []);
+      groups.get(type).push({ x, y, z });
+    }
+
+    const matrix = new THREE.Matrix4();
+    for (const [type, positions] of groups) {
+      const mesh = new THREE.InstancedMesh(this.boxGeo, this.materials[type] || this.materials.stone, positions.length);
+      for (let i = 0; i < positions.length; i++) {
+        const p = positions[i];
+        matrix.makeTranslation(p.x, p.y, p.z);
+        mesh.setMatrixAt(i, matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData = { isBlock: true, positions };
+      chunk.meshes.push(mesh);
+      this.scene.add(mesh);
+      this.meshes.push(mesh);
+    }
+  }
+
+  disposeChunkMeshes(chunk) {
+    if (!chunk.meshes.length) return;
+    const set = new Set(chunk.meshes);
+    this.meshes = this.meshes.filter((m) => !set.has(m));
+    for (const m of chunk.meshes) {
+      this.scene.remove(m);
+      if (m.dispose) m.dispose();
+    }
+    chunk.meshes = [];
+  }
+
+  enqueueAround(px, pz) {
+    const size = this.chunkSize;
+    const pcx = Math.floor(Math.round(px) / size);
+    const pcz = Math.floor(Math.round(pz) / size);
+    this.currentCx = pcx;
+    this.currentCz = pcz;
+    this.hasCentered = true;
+    const R = this.viewChunks;
+
+    for (let dz = -R; dz <= R; dz++) {
+      for (let dx = -R; dx <= R; dx++) {
+        const cx = pcx + dx;
+        const cz = pcz + dz;
+        const ck = this.chunkKey(cx, cz);
+        if (!this.chunks.has(ck) && !this.pendingSet.has(ck)) {
+          this.pendingChunks.push([cx, cz]);
+          this.pendingSet.add(ck);
+        }
+      }
+    }
+
+    this.pendingChunks.sort((a, b) => {
+      const da = (a[0] - pcx) ** 2 + (a[1] - pcz) ** 2;
+      const db = (b[0] - pcx) ** 2 + (b[1] - pcz) ** 2;
+      return da - db;
+    });
+
+    this.unloadFar(pcx, pcz);
+  }
+
+  processPending(limit = 2) {
+    const R = this.viewChunks;
+    let made = 0;
+    const max = limit === Infinity ? this.pendingChunks.length : limit;
+    while (this.pendingChunks.length && made < max) {
+      const [cx, cz] = this.pendingChunks.shift();
+      const ck = this.chunkKey(cx, cz);
+      this.pendingSet.delete(ck);
+      if (this.chunks.has(ck)) continue;
+      if (Math.abs(cx - this.currentCx) > R || Math.abs(cz - this.currentCz) > R) continue;
+      this.generateChunk(cx, cz);
+      made++;
+    }
+  }
+
+  unloadFar(pcx, pcz) {
+    const r = this.viewChunks + 1;
+    for (const [ck, chunk] of this.chunks) {
+      if (Math.abs(chunk.cx - pcx) > r || Math.abs(chunk.cz - pcz) > r) {
+        this.disposeChunkMeshes(chunk);
+        this.chunks.delete(ck);
+      }
+    }
+  }
+
+  generate(biome, seedStr = 'MYTHIC-2026') {
+    this.clear();
+    this.biome = biome;
+    this.seedStr = seedStr;
+    this.seedHash = hashString(seedStr + '|' + biome);
+
     for (const u of this.causticUniforms) u.value = biome === 'sea' ? 1 : 0;
 
-    // Translucent animated ocean canopy in Sea Mode
     if (biome === 'sea') {
       this.waterSurface = new THREE.Mesh(this.waterGeometry, this.waterMaterial);
       this.waterSurface.rotation.x = -Math.PI / 2;
       this.waterSurface.position.y = 14;
       this.waterSurface.renderOrder = 2;
       this.scene.add(this.waterSurface);
+    } else if (biome === 'jungle') {
+      this.waterSurface = new THREE.Mesh(this.riverGeometry, this.riverMaterial);
+      this.waterSurface.rotation.x = -Math.PI / 2;
+      this.waterSurface.position.y = 0.35;
+      this.waterSurface.renderOrder = 1;
+      this.scene.add(this.waterSurface);
     }
 
+    const rand = createSeededRandom(seedStr + '_' + biome + '_particles');
     this.spawnParticles(biome, rand);
+
+    this.enqueueAround(0, 6);
+    this.processPending(Infinity);
   }
 
   spawnParticles(biome, rand) {
@@ -594,9 +947,29 @@ export class VoxelWorld {
     this.particles.visible = true;
   }
 
-  update(dt) {
+  update(dt, playerPos = null) {
     this.time += dt;
     this.timeUniform.value = this.time;
+
+    if (playerPos) {
+      const size = this.chunkSize;
+      const pcx = Math.floor(Math.round(playerPos.x) / size);
+      const pcz = Math.floor(Math.round(playerPos.z) / size);
+      if (!this.hasCentered || pcx !== this.currentCx || pcz !== this.currentCz) {
+        this.enqueueAround(playerPos.x, playerPos.z);
+      }
+      if (!this.chunks.has(this.chunkKey(pcx, pcz))) {
+        this.generateChunk(pcx, pcz);
+      }
+      if (this.pendingChunks.length) this.processPending(2);
+
+      if (this.waterSurface) {
+        this.waterSurface.position.x = playerPos.x;
+        this.waterSurface.position.z = playerPos.z;
+      }
+      this.particles.position.x = playerPos.x;
+      this.particles.position.z = playerPos.z;
+    }
 
     if (!this.particles.visible || this.particleMeta.length === 0) return;
 

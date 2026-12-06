@@ -62,7 +62,7 @@ scene.add(camera);
 
 // Core Modules
 const world = new VoxelWorld(scene);
-const entities = new MythicEntities(scene);
+const entities = new MythicEntities(scene, world);
 const sound = new SoundEngine();
 
 // Game State
@@ -81,33 +81,42 @@ const player = {
 const raycaster = new THREE.Raycaster();
 raycaster.far = 7.5;
 
-function mineBlock() {
+function getTargetedBlock() {
   raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
   const hits = raycaster.intersectObjects(world.meshes, false);
-  if (hits.length > 0) {
-    if (world.removeBlock(hits[0].object)) {
-      blocksMined++;
-      sound.playBlockSound(false);
-      updateProgressionHUD();
-    }
+  if (hits.length === 0) return null;
+
+  const hit = hits[0];
+  const positions = hit.object.userData && hit.object.userData.positions;
+  if (!positions || hit.instanceId === undefined) return null;
+
+  const block = positions[hit.instanceId];
+  if (!block) return null;
+  return { hit, block, normal: hit.face ? hit.face.normal : null };
+}
+
+function mineBlock() {
+  const target = getTargetedBlock();
+  if (!target) return;
+  if (world.removeBlockAt(target.block.x, target.block.y, target.block.z)) {
+    blocksMined++;
+    sound.playBlockSound(false);
+    updateProgressionHUD();
   }
 }
 
 function placeBlock() {
-  raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
-  const hits = raycaster.intersectObjects(world.meshes, false);
-  if (hits.length > 0) {
-    const hit = hits[0];
-    const normal = hit.face.normal;
-    const nx = hit.object.position.x + normal.x;
-    const ny = hit.object.position.y + normal.y;
-    const nz = hit.object.position.z + normal.z;
+  const target = getTargetedBlock();
+  if (!target || !target.normal) return;
 
-    // Prevent placing block inside player's own body
-    if (Math.hypot(nx - player.pos.x, nz - player.pos.z) > 0.75 || Math.abs(ny - player.pos.y) > 1.4) {
-      world.addBlock(nx, ny, nz, blockTypes[selectedSlot]);
-      sound.playBlockSound(true);
-    }
+  const nx = target.block.x + Math.round(target.normal.x);
+  const ny = target.block.y + Math.round(target.normal.y);
+  const nz = target.block.z + Math.round(target.normal.z);
+
+  // Prevent placing a block inside the player's own body
+  if (Math.hypot(nx - player.pos.x, nz - player.pos.z) > 0.75 || Math.abs(ny - player.pos.y) > 1.4) {
+    world.addBlock(nx, ny, nz, blockTypes[selectedSlot]);
+    sound.playBlockSound(true);
   }
 }
 
@@ -173,7 +182,10 @@ function setBiome(biome) {
 
   world.generate(biome, seed);
   entities.spawnForBiome(biome);
-  player.pos.set(0, world.getGroundHeight(0, 6) + 2, 6);
+  sound.setBiome(biome);
+
+  // Spawn on the actual terrain surface (ignoring tree canopies).
+  player.pos.set(0, world.terrainHeight(0, 6) + 1.2, 6);
   player.velY = 0;
 }
 
@@ -222,28 +234,24 @@ function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
 
-  // Drive water/caustic time and ambient particles even behind the start modal
-  world.update(dt);
+  // Drive water/caustic time, particles, and infinite chunk streaming
+  world.update(dt, player.pos);
 
   if (document.getElementById('overlay').style.display === 'none') {
     controls.updateEndlessMine(dt);
 
-    // Player Movement
+    // Player Movement (endless - no boundary clamp)
     const moveDir = controls.getMovementVector();
     const baseSpeed = controls.isCrouching ? 2.6 : (controls.isSprinting ? 8.2 : 5.0);
     player.pos.x += moveDir.x * baseSpeed * dt;
     player.pos.z += moveDir.z * baseSpeed * dt;
-
-    // Boundary clamp within generated island/trench
-    player.pos.x = Math.max(-15, Math.min(15, player.pos.x));
-    player.pos.z = Math.max(-15, Math.min(15, player.pos.z));
 
     // Gravity / Buoyancy
     const gravity = currentBiome === 'sea' ? -7.5 : -19.5;
     player.velY += gravity * dt;
     player.pos.y += player.velY * dt;
 
-    const groundY = world.getGroundHeight(player.pos.x, player.pos.z);
+    const groundY = world.getGroundHeight(player.pos.x, player.pos.z, player.pos.y + 2);
     if (player.pos.y <= groundY) {
       player.pos.y = groundY;
       player.velY = 0;
@@ -253,14 +261,19 @@ function animate() {
     const eyeHeight = controls.isCrouching ? 1.05 : 1.65;
     camera.position.set(player.pos.x, player.pos.y + eyeHeight, player.pos.z);
 
-    // Update Mythical Creature & Proximity Alert
+    // Update the ecosystem, proximity alert, and dynamic tension layer
     const distToEntity = entities.update(dt, player.pos, controls.isCrouching, camera);
+    const tension = distToEntity < 28 ? Math.max(0, 1 - distToEntity / 28) : 0;
+    sound.setTension(tension);
+
     if (distToEntity < 18) {
       dangerAlert.style.display = 'block';
       sound.playEntityProximity(currentBiome, distToEntity);
     } else {
       dangerAlert.style.display = 'none';
     }
+  } else {
+    sound.setTension(0);
   }
 
   composer.render(dt);
