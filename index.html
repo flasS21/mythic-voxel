@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Mythic Voxel Lite | PG-13+ Edition</title>
+  <link rel="stylesheet" href="css/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+
+<body>
+  <div id="game-container"></div>
+
+  <!-- Crosshair -->
+  <div id="crosshair">+</div>
+
+  <!-- Top HUD: Biome Switcher & Stats -->
+  <header id="hud-top">
+    <div class="biome-buttons">
+      <button class="biome-btn active" data-biome="sea">🌊 Sea (The Bloop)</button>
+      <button class="biome-btn" data-biome="jungle">🌴 Jungle (Catnip)</button>
+      <button class="biome-btn" data-biome="grunge">🏚️ Dark Grunge (Siren Head)</button>
+    </div>
+    <div class="stats-bar">
+      <span id="score-display">Blocks Mined: 0</span>
+      <span id="tier-display">Tool: Wood Pick</span>
+      <button id="mute-btn" title="Toggle Audio">🔊</button>
+    </div>
+  </header>
+
+  <!-- Danger Proximity Warning -->
+  <div id="danger-alert">⚠️ ENTITY NEARBY — CROUCH (CTRL/C) OR RUN!</div>
+
+  <!-- Hotbar -->
+  <div id="hotbar">
+    <div class="slot active" data-block="stone" title="Key 1">1: Stone</div>
+    <div class="slot" data-block="wood" title="Key 2">2: Wood</div>
+    <div class="slot" data-block="coral" title="Key 3">3: Coral</div>
+    <div class="slot" data-block="rust" title="Key 4">4: Rust Metal</div>
+    <div class="slot" data-block="glow" title="Key 5">5: Glow Lantern</div>
+  </div>
+
+  <!-- Mobile Touch Controls (Mobile-First) -->
+  <div id="mobile-controls">
+    <div id="joystick-zone">
+      <div id="joystick-base">
+        <div id="joystick-stick"></div>
+      </div>
+    </div>
+    <div id="touch-look-zone"></div>
+    <div id="action-buttons">
+      <button id="btn-mine" class="act-btn mine">⛏️ MINE</button>
+      <button id="btn-place" class="act-btn place">🧱 PLACE</button>
+      <button id="btn-jump" class="act-btn jump">⬆️ JUMP</button>
+      <button id="btn-sprint" class="act-btn sprint">⚡ RUN</button>
+    </div>
+  </div>
+
+  <!-- Start / Pause Overlay -->
+  <div id="overlay">
+    <div class="modal">
+      <h1>MYTHIC VOXEL LITE</h1>
+      <p class="rating-tag">PG-13+ • Realistic Voxel Survival</p>
+      <p class="desc">
+        Explore massive deep-sea trenches, dense jungles, and eerie industrial ruins.
+        Beware of colossal entities lurking in the fog.
+      </p>
+      <div class="seed-box">
+        <label for="seed-input">Shared World Seed (Friends ke saath share karein):</label>
+        <input type="text" id="seed-input" value="MYTHIC-2026" maxlength="16" />
+      </div>
+      <div class="controls-guide">
+        <div><strong>Mobile:</strong> Left Stick Move • Drag Right Look • Hold Mine/Place</div>
+        <div><strong>Laptop (Windows):</strong> WASD Move • Space Jump • Shift Sprint • Ctrl/C Sneak • Left Click Mine •
+          Right Click Place</div>
+      </div>
+      <button id="start-btn">▶ PLAY / RESUME</button>
+    </div>
+  </div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+
+</html>
